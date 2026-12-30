@@ -13,9 +13,11 @@ import {
 import AttachFileRoundedIcon from '@mui/icons-material/AttachFileRounded';
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded';
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
+import DeleteOutlineRoundedIcon from '@mui/icons-material/DeleteOutlineRounded';
 import DescriptionOutlinedIcon from '@mui/icons-material/DescriptionOutlined';
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import InsertEmoticonOutlinedIcon from '@mui/icons-material/InsertEmoticonOutlined';
+import MicRoundedIcon from '@mui/icons-material/MicRounded';
 import ReplyRoundedIcon from '@mui/icons-material/ReplyRounded';
 import SendRoundedIcon from '@mui/icons-material/SendRounded';
 
@@ -34,6 +36,39 @@ function formatFileSize(bytes = 0) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatRecordTime(totalSeconds = 0) {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function pickSupportedAudioMimeType() {
+  if (typeof window === 'undefined' || typeof window.MediaRecorder === 'undefined') {
+    return '';
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+    'audio/mp4',
+  ];
+  for (const mime of candidates) {
+    if (typeof window.MediaRecorder.isTypeSupported === 'function') {
+      if (window.MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+  }
+  return '';
+}
+
+function mimeToExtension(mimeType = '') {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('ogg')) return '.ogg';
+  if (lower.includes('mp4') || lower.includes('m4a')) return '.m4a';
+  if (lower.includes('wav')) return '.wav';
+  return '.webm';
+}
+
 function MessageInput({
   roomId,
   disabled = false,
@@ -47,6 +82,7 @@ function MessageInput({
   onSaveEdit,
   onSendMessage,
   onSendMedia,
+  onSendVoice,
   onTyping,
 }) {
   const theme = useTheme();
@@ -54,11 +90,64 @@ function MessageInput({
   const [emojiAnchor, setEmojiAnchor] = useState(null);
   const [selectedFile, setSelectedFile] = useState(null);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [voiceError, setVoiceError] = useState('');
 
   const isTypingRef = useRef(false);
   const idleTimerRef = useRef(null);
   const inputRef = useRef(null);
   const fileInputRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const recordStreamRef = useRef(null);
+  const recordChunksRef = useRef([]);
+  const recordTimerRef = useRef(null);
+  const recordStartedAtRef = useRef(0);
+  const shouldSendOnStopRef = useRef(false);
+  const replyToRef = useRef(replyToMessage);
+  const onSendVoiceRef = useRef(onSendVoice);
+  const onClearReplyRef = useRef(onClearReply);
+
+  useEffect(() => {
+    replyToRef.current = replyToMessage;
+  }, [replyToMessage]);
+
+  useEffect(() => {
+    onSendVoiceRef.current = onSendVoice;
+  }, [onSendVoice]);
+
+  useEffect(() => {
+    onClearReplyRef.current = onClearReply;
+  }, [onClearReply]);
+
+  const cleanupRecording = useCallback(() => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (recordStreamRef.current) {
+      recordStreamRef.current.getTracks().forEach((track) => track.stop());
+      recordStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    recordChunksRef.current = [];
+  }, []);
+
+  const cancelRecording = useCallback(() => {
+    shouldSendOnStopRef.current = false;
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        cleanupRecording();
+      }
+    } else {
+      cleanupRecording();
+    }
+    setIsRecording(false);
+    setRecordSeconds(0);
+  }, [cleanupRecording]);
 
   const previewUrl = useMemo(() => {
     if (!selectedFile) return '';
@@ -134,20 +223,121 @@ function MessageInput({
     setSelectedFile(null);
     setEmojiAnchor(null);
     setUploadingMedia(false);
+    setVoiceError('');
+    cancelRecording();
     stopTyping();
     return () => {
       if (idleTimerRef.current) {
         clearTimeout(idleTimerRef.current);
       }
+      cancelRecording();
     };
-  }, [roomId, stopTyping]);
+  }, [roomId, stopTyping, cancelRecording]);
 
   const trimmed = text.trim();
   const isEditing = Boolean(editingMessage);
+  const showMicButton =
+    Boolean(onSendVoice) && !isEditing && !selectedFile && trimmed.length === 0;
   const canSend =
     !disabled &&
     !uploadingMedia &&
     (selectedFile ? true : trimmed.length > 0);
+
+  const startRecording = async () => {
+    if (disabled || uploadingMedia || isRecording || !onSendVoice) return;
+    setVoiceError('');
+
+    if (
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof window.MediaRecorder === 'undefined'
+    ) {
+      setVoiceError('Voice recording is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chosenMime = pickSupportedAudioMimeType();
+      const recorder = chosenMime
+        ? new window.MediaRecorder(stream, { mimeType: chosenMime })
+        : new window.MediaRecorder(stream);
+
+      recordStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      recordChunksRef.current = [];
+      shouldSendOnStopRef.current = false;
+      recordStartedAtRef.current = Date.now();
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const shouldSend = shouldSendOnStopRef.current;
+        const chunks = [...recordChunksRef.current];
+        const rawMime = recorder.mimeType || chosenMime || 'audio/webm';
+        const baseMime = rawMime.split(';')[0].trim() || 'audio/webm';
+        const durationSeconds = Math.max(
+          0.1,
+          Math.round(((Date.now() - recordStartedAtRef.current) / 1000) * 10) / 10
+        );
+
+        cleanupRecording();
+        setIsRecording(false);
+        setRecordSeconds(0);
+
+        if (!shouldSend || chunks.length === 0 || !onSendVoiceRef.current) {
+          return;
+        }
+
+        const ext = mimeToExtension(baseMime);
+        const blob = new Blob(chunks, { type: baseMime });
+        const voiceFile = new File([blob], `voice-message-${Date.now()}${ext}`, {
+          type: baseMime,
+        });
+
+        setUploadingMedia(true);
+        try {
+          const ok = await onSendVoiceRef.current(
+            voiceFile,
+            durationSeconds,
+            replyToRef.current?.id || null
+          );
+          if (ok !== false && onClearReplyRef.current && replyToRef.current) {
+            onClearReplyRef.current();
+          }
+        } finally {
+          setUploadingMedia(false);
+        }
+      };
+
+      stopTyping();
+      recorder.start();
+      setIsRecording(true);
+      setRecordSeconds(0);
+
+      recordTimerRef.current = setInterval(() => {
+        setRecordSeconds(Math.floor((Date.now() - recordStartedAtRef.current) / 1000));
+      }, 250);
+    } catch {
+      cleanupRecording();
+      setIsRecording(false);
+      setRecordSeconds(0);
+      setVoiceError('Microphone access denied. Please allow mic permissions.');
+    }
+  };
+
+  const handleSendRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') {
+      cancelRecording();
+      return;
+    }
+    shouldSendOnStopRef.current = true;
+    recorder.stop();
+  };
 
   const triggerTyping = useCallback(
     (value) => {
@@ -494,7 +684,116 @@ function MessageInput({
         </Box>
       )}
 
-      {/* Composer Row */}
+      {/* Voice recording error strip */}
+      {voiceError && (
+        <Box
+          sx={{
+            px: 2,
+            py: 0.65,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            borderBottom: `1px solid ${theme.chat.rowBorder}`,
+            backgroundColor: theme.chat.dangerSoft,
+          }}
+        >
+          <Typography variant="caption" sx={{ color: theme.chat.danger, fontWeight: 500 }}>
+            {voiceError}
+          </Typography>
+          <IconButton
+            size="small"
+            onClick={() => setVoiceError('')}
+            aria-label="Dismiss voice error"
+            sx={{ color: theme.chat.danger }}
+          >
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>
+        </Box>
+      )}
+
+      {/* Composer Row (or Active Voice Recording Bar) */}
+      {isRecording ? (
+        <Box
+          sx={{
+            px: { xs: 1.25, sm: 2 },
+            py: 1.15,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1.25,
+          }}
+        >
+          <Tooltip title="Cancel recording">
+            <IconButton
+              size="small"
+              onClick={cancelRecording}
+              aria-label="Cancel voice recording"
+              sx={{
+                width: 40,
+                height: 40,
+                borderRadius: '4px',
+                border: `1px solid ${theme.chat.border}`,
+                color: theme.chat.danger,
+                backgroundColor: theme.chat.dangerSoft,
+                '&:hover': {
+                  backgroundColor: theme.chat.dangerSoft,
+                  borderColor: theme.chat.danger,
+                },
+              }}
+            >
+              <DeleteOutlineRoundedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+
+          <Box
+            sx={{
+              flex: 1,
+              height: 40,
+              px: 1.5,
+              borderRadius: '4px',
+              backgroundColor: theme.chat.inputBg,
+              border: `1px solid ${theme.chat.danger}`,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 1.25,
+            }}
+          >
+            <Box className="record-pulse-dot" />
+            <Typography
+              variant="body2"
+              sx={{
+                fontWeight: 600,
+                fontVariantNumeric: 'tabular-nums',
+                color: theme.chat.textPrimary,
+              }}
+            >
+              {formatRecordTime(recordSeconds)}
+            </Typography>
+            <Typography variant="caption" color="text.secondary" noWrap>
+              Recording voice message...
+            </Typography>
+          </Box>
+
+          <Tooltip title="Send voice message">
+            <IconButton
+              onClick={handleSendRecording}
+              aria-label="Send voice message"
+              sx={{
+                width: 40,
+                height: 40,
+                borderRadius: '4px',
+                backgroundColor: theme.chat.accent,
+                color: theme.chat.accentContrast,
+                border: `1px solid ${theme.chat.accent}`,
+                '&:hover': {
+                  backgroundColor: theme.chat.accentHover,
+                },
+              }}
+            >
+              <SendRoundedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        </Box>
+      ) : (
       <Box
         component="form"
         onSubmit={handleSubmit}
@@ -617,7 +916,49 @@ function MessageInput({
           />
         </Box>
 
-        {/* Right submit button */}
+        {/* Right submit / voice record button */}
+        {showMicButton ? (
+          <Tooltip title={disabled ? 'Connecting to chat...' : 'Record voice message'}>
+            <span>
+              <IconButton
+                type="button"
+                disabled={disabled || uploadingMedia}
+                onClick={startRecording}
+                aria-label="Record voice message"
+                sx={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: '4px',
+                  backgroundColor: disabled || uploadingMedia
+                    ? theme.chat.disabledBg
+                    : theme.chat.accent,
+                  color: disabled || uploadingMedia
+                    ? theme.chat.textSecondary
+                    : theme.chat.accentContrast,
+                  border: `1px solid ${
+                    disabled || uploadingMedia ? theme.chat.border : theme.chat.accent
+                  }`,
+                  transition: 'background-color 150ms ease',
+                  '&:hover': {
+                    backgroundColor: disabled || uploadingMedia
+                      ? theme.chat.disabledBg
+                      : theme.chat.accentHover,
+                  },
+                  '&.Mui-disabled': {
+                    color: theme.chat.textSecondary,
+                    opacity: 0.6,
+                  },
+                }}
+              >
+                {uploadingMedia ? (
+                  <CircularProgress size={16} color="inherit" />
+                ) : (
+                  <MicRoundedIcon fontSize="small" />
+                )}
+              </IconButton>
+            </span>
+          </Tooltip>
+        ) : (
         <Tooltip
           title={
             isEditing
@@ -675,6 +1016,7 @@ function MessageInput({
             </IconButton>
           </span>
         </Tooltip>
+        )}
 
         {/* Quick Emoji Popover */}
         <Popover
@@ -722,6 +1064,7 @@ function MessageInput({
           </Box>
         </Popover>
       </Box>
+      )}
     </Box>
   );
 }

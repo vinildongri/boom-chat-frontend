@@ -45,6 +45,7 @@ export function CallProvider({ children }) {
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [screenStream, setScreenStream] = useState(null);
   const [callDurationSeconds, setCallDurationSeconds] = useState(0);
   const [callNotice, setCallNotice] = useState(null);
 
@@ -136,9 +137,13 @@ export function CallProvider({ children }) {
     pendingIceRef.current.clear();
 
     if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       screenStreamRef.current = null;
     }
+    setScreenStream(null);
     if (cameraTrackRef.current) {
       cameraTrackRef.current.stop();
       cameraTrackRef.current = null;
@@ -479,14 +484,18 @@ export function CallProvider({ children }) {
 
   const stopScreenShare = useCallback(async () => {
     if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       screenStreamRef.current = null;
     }
+    setScreenStream(null);
     const camTrack = cameraTrackRef.current;
     peersRef.current.forEach((pc) => {
       const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-      if (videoSender && camTrack) {
-        videoSender.replaceTrack(camTrack).catch(() => {});
+      if (videoSender) {
+        videoSender.replaceTrack(camTrack || null).catch(() => {});
       }
     });
     setIsScreenSharing(false);
@@ -511,6 +520,7 @@ export function CallProvider({ children }) {
       if (!screenTrack) return;
 
       screenStreamRef.current = displayStream;
+      setScreenStream(displayStream);
       peersRef.current.forEach((pc) => {
         const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
         if (videoSender) {
@@ -734,6 +744,7 @@ export function CallProvider({ children }) {
       isMuted,
       isVideoOff,
       isScreenSharing,
+      screenStream,
       callDurationSeconds,
       callNotice,
       clearCallNotice,
@@ -756,6 +767,7 @@ export function CallProvider({ children }) {
       isMuted,
       isVideoOff,
       isScreenSharing,
+      screenStream,
       callDurationSeconds,
       callNotice,
       clearCallNotice,

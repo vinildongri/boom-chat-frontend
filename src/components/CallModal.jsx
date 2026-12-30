@@ -43,7 +43,7 @@ function getParticipantName(p) {
   return p.username || p.name || p.email || 'Participant';
 }
 
-function VideoElement({ stream, muted = false, mirror = false }) {
+function VideoElement({ stream, muted = false, mirror = false, fit = 'cover' }) {
   const videoRef = useRef(null);
 
   useEffect(() => {
@@ -64,7 +64,7 @@ function VideoElement({ stream, muted = false, mirror = false }) {
       sx={{
         width: '100%',
         height: '100%',
-        objectFit: 'cover',
+        objectFit: fit,
         transform: mirror ? 'scaleX(-1)' : 'none',
         display: 'block',
       }}
@@ -97,7 +97,7 @@ function ParticipantTile({
         minHeight: compact ? 110 : 180,
         borderRadius: '6px',
         overflow: 'hidden',
-        backgroundColor: theme.chat.surface,
+        backgroundColor: isScreenSharing ? '#000000' : theme.chat.surface,
         border: `1px solid ${isScreenSharing ? theme.chat.accent : theme.chat.border}`,
         display: 'flex',
         alignItems: 'center',
@@ -109,6 +109,7 @@ function ParticipantTile({
           stream={stream}
           muted={isSelf}
           mirror={isSelf && !isScreenSharing}
+          fit={isScreenSharing ? 'contain' : 'cover'}
         />
       ) : (
         <>
@@ -199,6 +200,7 @@ function CallModal() {
     isMuted,
     isVideoOff,
     isScreenSharing,
+    screenStream,
     callDurationSeconds,
     callNotice,
     clearCallNotice,
@@ -395,6 +397,41 @@ function CallModal() {
           />
         </Box>
 
+        {/* Active screen sharing banner */}
+        {isScreenSharing && (
+          <Box
+            sx={{
+              px: 2.5,
+              py: 0.9,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 1.5,
+              backgroundColor: theme.chat.accentSoft,
+              borderBottom: `1px solid ${theme.chat.accentBorder}`,
+              flexShrink: 0,
+            }}
+          >
+            <PresentToAllRoundedIcon fontSize="small" sx={{ color: theme.chat.accent }} />
+            <Typography
+              variant="body2"
+              sx={{ fontWeight: 600, fontSize: '0.86rem', color: theme.chat.textPrimary }}
+            >
+              You are sharing your screen
+            </Typography>
+            <Button
+              size="small"
+              variant="contained"
+              color="error"
+              startIcon={<StopScreenShareRoundedIcon fontSize="small" />}
+              onClick={toggleScreenShare}
+              sx={{ borderRadius: '4px', py: 0.35, px: 1.5 }}
+            >
+              Stop
+            </Button>
+          </Box>
+        )}
+
         {/* Responsive Participant Grid */}
         <Box
           sx={{
@@ -463,7 +500,7 @@ function CallModal() {
                   compact
                   isSelf
                   name={selfName}
-                  stream={localStream}
+                  stream={isScreenSharing && screenStream ? screenStream : localStream}
                   isMuted={isMuted}
                   isVideoOff={isVideoOff}
                   isScreenSharing={isScreenSharing}
@@ -484,7 +521,7 @@ function CallModal() {
               <ParticipantTile
                 isSelf
                 name={selfName}
-                stream={localStream}
+                stream={isScreenSharing && screenStream ? screenStream : localStream}
                 isMuted={isMuted}
                 isVideoOff={isVideoOff}
                 isScreenSharing={isScreenSharing}

@@ -59,9 +59,17 @@ import { useCall } from '../context/CallContext';
 import { useSocket } from '../context/SocketContext';
 import { useThemeMode } from '../context/ThemeModeContext';
 import { getAvatarColor, getInitials } from '../theme/theme';
+import {
+  clearCachedRoomMessages,
+  getCachedMessages,
+  setCachedMessages,
+  transformCachedMessages,
+  upsertCachedMessage,
+} from '../utils/chatCache';
 import { formatLastSeen } from './ContactInfoDrawer';
 import MessageInput from './MessageInput';
 import TypingIndicator from './TypingIndicator';
+import VoiceMessagePlayer from './VoiceMessagePlayer';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 const STATUS_RANK = { sent: 1, delivered: 2, read: 3 };
@@ -428,6 +436,8 @@ function ChatRoom({
         return;
       }
 
+      upsertCachedMessage(currentRoomId, incoming);
+
       setMessages((prev) => {
         if (incoming.hasServerId && prev.some((m) => m.id === incoming.id)) {
           return prev;
@@ -546,7 +556,7 @@ function ChatRoom({
     };
   }, [activeRoomId, joinRoom, leaveRoom, markAsRead]);
 
-  // Fetch room message history on room switch
+  // Fetch room message history on room switch (instant cache-first, silent background refresh)
   useEffect(() => {
     if (!activeRoomId) {
       setMessages([]);
@@ -556,12 +566,25 @@ function ChatRoom({
     }
 
     let cancelled = false;
-    setLoadingHistory(true);
+    const cached = getCachedMessages(activeRoomId);
+    const hasCached = cached !== null;
+
     setHistoryError('');
-    setMessages([]);
     setShowScrollBottom(false);
     setHasNewBelow(false);
     isNearBottomRef.current = true;
+
+    if (hasCached) {
+      setMessages(cached);
+      setLoadingHistory(false);
+      if (cached.length > 0 && onLastMessageRef.current) {
+        onLastMessageRef.current(activeRoomId, cached[cached.length - 1]);
+      }
+      requestAnimationFrame(() => scrollToBottom('auto'));
+    } else {
+      setMessages([]);
+      setLoadingHistory(true);
+    }
 
     async function fetchHistory() {
       try {
@@ -578,13 +601,16 @@ function ChatRoom({
         const normalized = list
           .map((item, idx) => normalizeMessage(item, idx))
           .filter(Boolean);
+        setCachedMessages(activeRoomId, normalized);
         setMessages(normalized);
         if (normalized.length > 0 && onLastMessageRef.current) {
           onLastMessageRef.current(activeRoomId, normalized[normalized.length - 1]);
         }
-        requestAnimationFrame(() => scrollToBottom('auto'));
+        if (!hasCached || isNearBottomRef.current) {
+          requestAnimationFrame(() => scrollToBottom('auto'));
+        }
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || hasCached) return;
         setHistoryError(
           getApiErrorMessage(err, 'Failed to load message history for this room.')
         );
@@ -616,15 +642,15 @@ function ChatRoom({
     const handleMessageDeleted = (payload) => {
       if (!payload) return;
       const roomId = String(payload.roomId || payload.room || '');
-      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
       const messageId = String(payload.messageId || payload._id || payload.id || '');
       if (!messageId) return;
 
-      if (payload.scope === 'me') {
-        setMessages((prev) => prev.filter((m) => m.id !== messageId));
-      } else if (payload.scope === 'everyone' || payload.isDeletedForEveryone) {
-        setMessages((prev) =>
-          prev.map((m) =>
+      const applyDelete = (list) => {
+        if (payload.scope === 'me') {
+          return list.filter((m) => m.id !== messageId);
+        }
+        if (payload.scope === 'everyone' || payload.isDeletedForEveryone) {
+          return list.map((m) =>
             m.id === messageId
               ? {
                   ...m,
@@ -634,31 +660,43 @@ function ChatRoom({
                   reactions: [],
                 }
               : m
-          )
-        );
+          );
+        }
+        return list;
+      };
+
+      const targetRoomId = roomId || activeRoomIdRef.current;
+      if (targetRoomId) {
+        transformCachedMessages(targetRoomId, applyDelete);
       }
+      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
+      setMessages(applyDelete);
     };
 
     const handleMessageReactionUpdated = (payload) => {
       if (!payload) return;
       const roomId = String(payload.roomId || '');
-      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
       const messageId = String(payload.messageId || '');
       if (!messageId) return;
       const nextReactions = Array.isArray(payload.reactions) ? payload.reactions : [];
-      setMessages((prev) =>
-        prev.map((m) => (m.id === messageId ? { ...m, reactions: nextReactions } : m))
-      );
+      const applyReaction = (list) =>
+        list.map((m) => (m.id === messageId ? { ...m, reactions: nextReactions } : m));
+
+      const targetRoomId = roomId || activeRoomIdRef.current;
+      if (targetRoomId) {
+        transformCachedMessages(targetRoomId, applyReaction);
+      }
+      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
+      setMessages(applyReaction);
     };
 
     const handleMessageEdited = (payload) => {
       if (!payload) return;
       const roomId = String(payload.roomId || '');
-      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
       const messageId = String(payload.messageId || '');
       if (!messageId) return;
-      setMessages((prev) =>
-        prev.map((m) =>
+      const applyEdit = (list) =>
+        list.map((m) =>
           m.id === messageId
             ? {
                 ...m,
@@ -667,13 +705,22 @@ function ChatRoom({
                 editedAt: payload.editedAt || new Date().toISOString(),
               }
             : m
-        )
-      );
+        );
+
+      const targetRoomId = roomId || activeRoomIdRef.current;
+      if (targetRoomId) {
+        transformCachedMessages(targetRoomId, applyEdit);
+      }
+      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
+      setMessages(applyEdit);
     };
 
     const handleChatCleared = (payload) => {
       if (!payload) return;
       const roomId = String(payload.roomId || payload.room || '');
+      if (roomId) {
+        clearCachedRoomMessages(roomId);
+      }
       if (roomId && activeRoomIdRef.current && roomId === activeRoomIdRef.current) {
         setMessages([]);
       }
@@ -682,14 +729,12 @@ function ChatRoom({
     const handleMessagesDelivered = (payload) => {
       if (!payload) return;
       const roomId = String(payload.roomId || '');
-      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
       const statusMap = payload.statusMap || {};
       const idSet = new Set(
         Array.isArray(payload.messageIds) ? payload.messageIds.map(String) : []
       );
-
-      setMessages((prev) =>
-        prev.map((m) => {
+      const applyDelivered = (list) =>
+        list.map((m) => {
           if (statusMap[m.id]) {
             return { ...m, status: pickHigherStatus(m.status, statusMap[m.id]) };
           }
@@ -697,8 +742,14 @@ function ChatRoom({
             return { ...m, status: pickHigherStatus(m.status, 'delivered') };
           }
           return m;
-        })
-      );
+        });
+
+      const targetRoomId = roomId || activeRoomIdRef.current;
+      if (targetRoomId) {
+        transformCachedMessages(targetRoomId, applyDelivered);
+      }
+      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
+      setMessages(applyDelivered);
     };
 
     const handleMessagesRead = (payload) => {
@@ -708,14 +759,12 @@ function ChatRoom({
       if (readerId && readerId === currentUserIdRef.current && onMessagesReadRef.current) {
         onMessagesReadRef.current(roomId || activeRoomIdRef.current);
       }
-      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
       const statusMap = payload.statusMap || {};
       const idSet = new Set(
         Array.isArray(payload.messageIds) ? payload.messageIds.map(String) : []
       );
-
-      setMessages((prev) =>
-        prev.map((m) => {
+      const applyRead = (list) =>
+        list.map((m) => {
           if (statusMap[m.id]) {
             return { ...m, status: pickHigherStatus(m.status, statusMap[m.id]) };
           }
@@ -732,8 +781,14 @@ function ChatRoom({
             return { ...m, status: 'read' };
           }
           return m;
-        })
-      );
+        });
+
+      const targetRoomId = roomId || activeRoomIdRef.current;
+      if (targetRoomId) {
+        transformCachedMessages(targetRoomId, applyRead);
+      }
+      if (roomId && activeRoomIdRef.current && roomId !== activeRoomIdRef.current) return;
+      setMessages(applyRead);
     };
 
     const handleSystemMessage = (payload) => {
@@ -776,6 +831,7 @@ function ChatRoom({
     setSendError('');
     try {
       await onClearChat(activeRoomId, scope);
+      clearCachedRoomMessages(activeRoomId);
       setMessages([]);
       setConfirmClearAllOpen(false);
     } catch (err) {
@@ -829,23 +885,22 @@ function ChatRoom({
           targetId
         )}?scope=${scope}`
       );
-      if (scope === 'me') {
-        setMessages((prev) => prev.filter((m) => m.id !== targetId));
-      } else {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === targetId
-              ? {
-                  ...m,
-                  isDeletedForEveryone: true,
-                  content: 'This message was deleted',
-                  media: null,
-                  reactions: [],
-                }
-              : m
-          )
-        );
-      }
+      const applyLocalDelete = (list) =>
+        scope === 'me'
+          ? list.filter((m) => m.id !== targetId)
+          : list.map((m) =>
+              m.id === targetId
+                ? {
+                    ...m,
+                    isDeletedForEveryone: true,
+                    content: 'This message was deleted',
+                    media: null,
+                    reactions: [],
+                  }
+                : m
+            );
+      transformCachedMessages(activeRoomId, applyLocalDelete);
+      setMessages(applyLocalDelete);
     } catch (err) {
       setSendError(getApiErrorMessage(err, 'Could not delete message.'));
     } finally {
@@ -921,6 +976,36 @@ function ChatRoom({
     [activeRoomId, appendMessage]
   );
 
+  const handleSendVoice = useCallback(
+    async (file, duration, replyTo = null) => {
+      if (!activeRoomId || !file) return false;
+      setSendError('');
+      const formData = new FormData();
+      formData.append('file', file);
+      if (Number.isFinite(duration) && duration >= 0) {
+        formData.append('duration', String(Math.round(duration * 10) / 10));
+      }
+      if (replyTo) formData.append('replyTo', replyTo);
+
+      try {
+        const data = await apiClient.post(
+          `/rooms/${encodeURIComponent(activeRoomId)}/messages/media`,
+          formData,
+          { timeoutMs: 60000 }
+        );
+        const saved = data?.message || data?.data?.message || data;
+        if (saved && (saved._id || saved.id)) {
+          appendMessage(saved);
+        }
+        return true;
+      } catch (err) {
+        setSendError(getApiErrorMessage(err, 'Could not upload voice message.'));
+        return false;
+      }
+    },
+    [activeRoomId, appendMessage]
+  );
+
   const handleSaveEdit = useCallback(
     async (messageId, nextText) => {
       if (!activeRoomId || !messageId || !nextText.trim()) return false;
@@ -933,8 +1018,8 @@ function ChatRoom({
           { text: nextText.trim() }
         );
         const updated = data?.message || data?.data?.message;
-        setMessages((prev) =>
-          prev.map((m) =>
+        const applyLocalEdit = (list) =>
+          list.map((m) =>
             m.id === messageId
               ? {
                   ...m,
@@ -943,8 +1028,9 @@ function ChatRoom({
                   editedAt: updated?.editedAt || new Date().toISOString(),
                 }
               : m
-          )
-        );
+          );
+        transformCachedMessages(activeRoomId, applyLocalEdit);
+        setMessages(applyLocalEdit);
         setEditingMessage(null);
         return true;
       } catch (err) {
@@ -2025,12 +2111,11 @@ function ChatRoom({
                         )}
 
                         {!message.isDeletedForEveryone && message.type === 'audio' && mediaUrl && (
-                          <Box sx={{ minWidth: 230, mb: message.content ? 0.5 : 0.25 }}>
-                            <Box
-                              component="audio"
+                          <Box sx={{ mb: message.content ? 0.5 : 0.1 }}>
+                            <VoiceMessagePlayer
                               src={mediaUrl}
-                              controls
-                              sx={{ width: '100%', height: 36 }}
+                              durationHint={Number(message.media?.duration || 0)}
+                              isOwn={isOwn}
                             />
                           </Box>
                         )}
@@ -2387,6 +2472,7 @@ function ChatRoom({
               onSaveEdit={handleSaveEdit}
               onSendMessage={handleSendMessage}
               onSendMedia={handleSendMedia}
+              onSendVoice={handleSendVoice}
               onTyping={handleTyping}
             />
           )}

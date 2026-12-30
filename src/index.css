@@ -82,3 +82,25 @@ body,
 .typing-dot:nth-child(3) {
   animation-delay: 0.32s;
 }
+
+/* Pulsing indicator for active voice message recording */
+@keyframes rtRecordPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+}
+
+.record-pulse-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background-color: #ef5350;
+  flex-shrink: 0;
+  animation: rtRecordPulse 1.1s infinite ease-in-out;
+}

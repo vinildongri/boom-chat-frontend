@@ -38,6 +38,11 @@ import RoomSidebar from '../components/RoomSidebar';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { useThemeMode } from '../context/ThemeModeContext';
+import {
+  deleteCachedRoomMessages,
+  getCachedRooms,
+  setCachedRooms,
+} from '../utils/chatCache';
 import { playMessageSound, playRequestSound } from '../utils/sounds';
 import { getAvatarColor, getInitials } from '../theme/theme';
 
@@ -135,14 +140,17 @@ function ChatPage() {
   const { user, logout } = useAuth();
   const { socket, connectionStatus, onlineUsers } = useSocket();
 
-  const [publicRooms, setPublicRooms] = useState([]);
+  const [publicRooms, setPublicRooms] = useState(() => getCachedRooms() || []);
   const [directUsers, setDirectUsers] = useState([]);
   const [directRoomIdByUserId, setDirectRoomIdByUserId] = useState({});
   const [lastMessagesByRoom, setLastMessagesByRoom] = useState({});
-  const [activeRoom, setActiveRoom] = useState(null);
+  const [activeRoom, setActiveRoom] = useState(() => {
+    const cached = getCachedRooms();
+    return cached && cached.length > 0 ? cached[0] : null;
+  });
   const [sidebarFilter, setSidebarFilter] = useState('all');
 
-  const [loadingRooms, setLoadingRooms] = useState(true);
+  const [loadingRooms, setLoadingRooms] = useState(() => getCachedRooms() === null);
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [startingDirectUserId, setStartingDirectUserId] = useState(null);
 
@@ -177,7 +185,10 @@ function ChatPage() {
 
   useEffect(() => {
     publicRoomsRef.current = publicRooms;
-  }, [publicRooms]);
+    if (!loadingRooms) {
+      setCachedRooms(publicRooms);
+    }
+  }, [publicRooms, loadingRooms]);
 
   const showToast = useCallback((message, severity = 'error', roomId = null) => {
     setToast({ open: true, severity, message, roomId });
@@ -190,7 +201,8 @@ function ChatPage() {
     let cancelled = false;
 
     async function loadRooms() {
-      setLoadingRooms(true);
+      const hasCached = getCachedRooms() !== null;
+      if (!hasCached) setLoadingRooms(true);
       try {
         const data = await apiClient.get('/rooms');
         if (cancelled) return;
@@ -203,10 +215,17 @@ function ChatPage() {
         const normalized = rawRooms
           .map((room) => normalizeRoom(room, currentUserId))
           .filter((room) => room && !room.isDirect);
+        setCachedRooms(normalized);
         setPublicRooms(normalized);
-        setActiveRoom((prev) => prev || normalized[0] || null);
+        setActiveRoom((prev) => {
+          if (prev) {
+            const refreshed = normalized.find((r) => String(r.id) === String(prev.id));
+            return refreshed ? { ...prev, ...refreshed } : prev;
+          }
+          return normalized[0] || null;
+        });
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !hasCached) {
           showToast(getApiErrorMessage(err, 'Unable to load rooms.'));
         }
       } finally {
@@ -339,6 +358,7 @@ function ChatPage() {
   );
 
   const fallbackToGeneralOrEmpty = useCallback((excludedRoomId) => {
+    deleteCachedRoomMessages(excludedRoomId);
     setPublicRooms((prev) => {
       const remaining = prev.filter((r) => String(r.id) !== String(excludedRoomId));
       setActiveRoom((current) => {

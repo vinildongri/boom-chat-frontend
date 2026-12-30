@@ -12,6 +12,7 @@ import apiClient, {
   UNAUTHORIZED_EVENT,
   USER_STORAGE_KEY,
 } from '../api/apiClient';
+import { clearChatCache } from '../utils/chatCache';
 
 const AuthContext = createContext(null);
 
@@ -70,6 +71,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const clearLocalSession = useCallback(() => {
+    clearChatCache();
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     localStorage.removeItem(USER_STORAGE_KEY);
     setToken(null);
