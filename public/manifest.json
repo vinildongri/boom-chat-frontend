@@ -1,0 +1,9 @@
+{
+  "short_name": "boomchat",
+  "name": "boomchat — Real-Time Chat",
+  "start_url": ".",
+  "display": "standalone",
+  "theme_color": "#111b21",
+  "background_color": "#0b141a",
+  "icons": []
+}
